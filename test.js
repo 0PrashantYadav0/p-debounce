@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import {strict as assert} from 'node:assert';
 import {setTimeout as delay} from 'node:timers/promises';
+import {syncBuiltinESMExports} from 'node:module';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import pDebounce from './index.js';
@@ -13,7 +14,21 @@ test('single call', async () => {
 	assert.equal(result, fixture);
 });
 
-test('multiple calls', async () => {
+test('multiple calls', async t => {
+	// Use a fake clock, so event-loop stalls cannot affect the elapsed time.
+	// Syncing makes the named `delay` import use the fake clock too.
+	t.mock.timers.enable({apis: ['setTimeout', 'Date']});
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.timers.reset();
+		syncBuiltinESMExports();
+	});
+
+	// `setImmediate` is not faked, so this lets all pending promise callbacks run.
+	const flush = () => new Promise(resolve => {
+		setImmediate(resolve);
+	});
+
 	let count = 0;
 	const start = Date.now();
 
@@ -23,16 +38,34 @@ test('multiple calls', async () => {
 		return value;
 	}, 100);
 
-	const results = await Promise.all([1, 2, 3, 4, 5].map(value => debounced(value)));
-	const elapsed = Date.now() - start;
+	let elapsed;
+	const promise = Promise.all([1, 2, 3, 4, 5].map(value => debounced(value))).then(results => {
+		elapsed = Date.now() - start;
+		return results;
+	});
 
-	assert.deepEqual(results, [5, 5, 5, 5, 5]);
-	assert.equal(count, 1);
-	assert.ok(elapsed >= 130, `Expected at least 130ms, got ${elapsed}ms`);
-	assert.ok(elapsed <= 170, `Expected at most 170ms, got ${elapsed}ms`);
+	t.mock.timers.tick(99);
+	t.assert.strictEqual(count, 0);
+	t.mock.timers.tick(1);
+	t.assert.strictEqual(count, 1);
 
-	await delay(200);
-	assert.equal(await debounced(6), 6);
+	t.mock.timers.tick(49);
+	await flush();
+	t.assert.strictEqual(elapsed, undefined);
+	t.mock.timers.tick(1);
+	await flush();
+
+	// Checked before awaiting, so a still pending promise fails instead of hanging
+	t.assert.ok(elapsed >= 130, `Expected at least 130ms, got ${elapsed}ms`);
+	t.assert.ok(elapsed <= 170, `Expected at most 170ms, got ${elapsed}ms`);
+	t.assert.deepStrictEqual(await promise, [5, 5, 5, 5, 5]);
+	t.assert.strictEqual(count, 1);
+
+	t.mock.timers.tick(200);
+	const nextPromise = debounced(6);
+	t.mock.timers.tick(100);
+	t.mock.timers.tick(50);
+	t.assert.strictEqual(await nextPromise, 6);
 });
 
 test('.promise()', async () => {
