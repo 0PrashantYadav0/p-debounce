@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import {strict as assert} from 'node:assert';
-import {setTimeout as delay} from 'node:timers/promises';
+import {setTimeout as delay, setImmediate} from 'node:timers/promises';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import pDebounce from './index.js';
@@ -13,9 +13,11 @@ test('single call', async () => {
 	assert.equal(result, fixture);
 });
 
-test('multiple calls', async () => {
+test('multiple calls', async t => {
+	t.mock.timers.enable({apis: ['setTimeout']});
+
 	let count = 0;
-	const start = Date.now();
+	let isSettled = false;
 
 	const debounced = pDebounce(async value => {
 		count++;
@@ -23,16 +25,28 @@ test('multiple calls', async () => {
 		return value;
 	}, 100);
 
-	const results = await Promise.all([1, 2, 3, 4, 5].map(value => debounced(value)));
-	const elapsed = Date.now() - start;
+	const promise = Promise.all([1, 2, 3, 4, 5].map(value => debounced(value))).then(results => {
+		isSettled = true;
+		return results;
+	});
 
-	assert.deepEqual(results, [5, 5, 5, 5, 5]);
-	assert.equal(count, 1);
-	assert.ok(elapsed >= 130, `Expected at least 130ms, got ${elapsed}ms`);
-	assert.ok(elapsed <= 170, `Expected at most 170ms, got ${elapsed}ms`);
+	t.mock.timers.tick(99);
+	t.assert.strictEqual(count, 0);
+	t.mock.timers.tick(1);
+	t.assert.strictEqual(count, 1);
 
-	await delay(200);
-	assert.equal(await debounced(6), 6);
+	t.mock.timers.tick(49);
+	await setImmediate();
+	t.assert.strictEqual(isSettled, false);
+	t.mock.timers.tick(1);
+
+	t.assert.deepStrictEqual(await promise, [5, 5, 5, 5, 5]);
+	t.assert.strictEqual(count, 1);
+
+	const next = debounced(6);
+	t.mock.timers.tick(100);
+	t.mock.timers.tick(50);
+	t.assert.strictEqual(await next, 6);
 });
 
 test('.promise()', async () => {
